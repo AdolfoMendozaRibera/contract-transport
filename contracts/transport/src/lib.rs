@@ -4,6 +4,10 @@ use soroban_sdk::{
     symbol_short, panic_with_error, token
 };
 
+use soroban_sdk::IntoVal;
+
+const NFT_CONTRACT: Symbol = symbol_short!("nft_cont");
+
 // Símbolos para las claves de storage
 const DRIVERS: Symbol = symbol_short!("drivers");
 const TRIPS: Symbol = symbol_short!("trips");
@@ -98,6 +102,20 @@ impl TransportContract {
         env.storage().persistent().set(&TRIPS, &empty_trips);
         env.storage().persistent().set(&BALANCES, &empty_balances);
     }
+
+
+    pub fn set_nft_contract(env: Env, admin: Address, nft_contract: Address) {
+        admin.require_auth();
+        Self::require_initialized(&env);
+        
+        let stored_admin: Address = env.storage().instance().get(&ADMIN).unwrap();
+        if admin != stored_admin {
+            panic_with_error!(&env, Error::Unauthorized);
+        }
+        
+        env.storage().instance().set(&NFT_CONTRACT, &nft_contract);
+    }
+    
     
     /// Registra un nuevo chofer y devuelve su ID único
     pub fn register_driver(env: Env, driver_wallet: Address) -> u32 {
@@ -298,23 +316,42 @@ impl TransportContract {
         Self::check_and_reward_nft(&env, &passenger, new_passenger_info.total_trips);
     }
     
-    /// Verifica si el pasajero merece un NFT y emite evento
-    fn check_and_reward_nft(env: &Env, passenger: &Address, trip_count: u32) {
-        let nft_tier = match trip_count {
-            10 => Some(NFTTier::Bronze),
-            25 => Some(NFTTier::Silver),
-            50 => Some(NFTTier::Gold),
-            100 => Some(NFTTier::Platinum),
-            _ => None,
-        };
-        
-        if let Some(tier) = nft_tier {
+    // Función corregida en el contrato de transporte
+fn check_and_reward_nft(env: &Env, passenger: &Address, trip_count: u32) {
+    let tier_name = match trip_count {
+        10 => Some("Bronze"),
+        25 => Some("Silver"),
+        50 => Some("Gold"),
+        100 => Some("Platinum"),
+        _ => None,
+    };
+    
+    if let Some(tier) = tier_name {
+        // Obtener la dirección del contrato NFT
+        if let Some(nft_contract_addr) = env.storage().instance().get::<Symbol, Address>(&NFT_CONTRACT) {
+            let contract_address = env.current_contract_address(); // Dirección del contrato de transporte
+            
+            // Llamar al contrato NFT para mintear el NFT
+            // CAMBIO: Pasar la dirección del contrato de transporte como caller
+            env.invoke_contract::<()>(
+                &nft_contract_addr,
+                &Symbol::new(env, "mint_for_passenger"),
+                (contract_address, passenger.clone(), tier).into_val(env), // Pasar contract_address como caller
+            );
+            
+            // También emitir evento local
             env.events().publish(
                 (Symbol::new(env, "nft_reward_earned"), passenger.clone()),
                 (tier, trip_count)
             );
         }
     }
+}
+
+    // Agregar método para obtener el contrato NFT configurado
+pub fn get_nft_contract(env: Env) -> Option<Address> {
+    env.storage().instance().get(&NFT_CONTRACT)
+}
     
     /// Permite a un chofer retirar sus ganancias
     pub fn withdraw_earnings(env: Env, driver_id: u32) {
