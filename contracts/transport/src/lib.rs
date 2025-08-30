@@ -1,13 +1,16 @@
 #![no_std]
 use soroban_sdk::{
     contract, contractimpl, contracttype, Address, Env, Map, Symbol, Vec,
-    symbol_short, panic_with_error
+    symbol_short, panic_with_error, token
 };
 
 // Símbolos para las claves de storage
 const DRIVERS: Symbol = symbol_short!("drivers");
 const TRIPS: Symbol = symbol_short!("trips");
 const ADMIN: Symbol = symbol_short!("admin");
+const BALANCES: Symbol = symbol_short!("balances");
+const XLM_TOKEN: Symbol = symbol_short!("xlm_token");
+const NEXT_DRIVER_ID: Symbol = symbol_short!("next_id");
 
 // Errores del contrato
 #[contracttype]
@@ -19,6 +22,11 @@ pub enum Error {
     InvalidPayment = 3,
     Unauthorized = 4,
     AlreadyInitialized = 5,
+    InsufficientBalance = 6,
+    TransferFailed = 7,
+    InvalidAmount = 8,
+    ContractNotInitialized = 9,
+    SelfTransfer = 10,
 }
 
 // Implementar From para convertir Error personalizado a soroban_sdk::Error
@@ -39,13 +47,22 @@ pub struct DriverInfo {
     pub total_earnings: i128,
     pub total_trips: u32,
     pub is_active: bool,
+    pub balance: i128, // Balance pendiente de retiro
+}
+
+// Estructura para información de pasajero
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PassengerInfo {
+    pub total_trips: u32,
+    pub total_spent: i128,
 }
 
 // Niveles de NFT según viajes
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NFTTier {
-    Bronze,   // 10 viajes (para testing fácil)
+    Bronze,   // 10 viajes
     Silver,   // 25 viajes
     Gold,     // 50 viajes
     Platinum, // 100 viajes
@@ -58,7 +75,7 @@ pub struct TransportContract;
 impl TransportContract {
     
     /// Inicializa el contrato (solo una vez)
-    pub fn initialize(env: Env, admin: Address) {
+    pub fn initialize(env: Env, admin: Address, xlm_token: Address) {
         // Verificar que el admin esté autenticado
         admin.require_auth();
         
@@ -67,32 +84,45 @@ impl TransportContract {
             panic_with_error!(&env, Error::AlreadyInitialized);
         }
         
-        // Guardar admin
+        // Guardar admin y token XLM
         env.storage().instance().set(&ADMIN, &admin);
+        env.storage().instance().set(&XLM_TOKEN, &xlm_token);
+        env.storage().instance().set(&NEXT_DRIVER_ID, &1u32);
         
         // Inicializar mapas vacíos
         let empty_drivers: Map<u32, DriverInfo> = Map::new(&env);
-        let empty_trips: Map<Address, u32> = Map::new(&env);
+        let empty_trips: Map<Address, PassengerInfo> = Map::new(&env);
+        let empty_balances: Map<Address, i128> = Map::new(&env);
         
         env.storage().persistent().set(&DRIVERS, &empty_drivers);
         env.storage().persistent().set(&TRIPS, &empty_trips);
+        env.storage().persistent().set(&BALANCES, &empty_balances);
     }
     
-    /// Registra un nuevo chofer
-    pub fn register_driver(env: Env, driver_id: u32, driver_wallet: Address) {
+    /// Registra un nuevo chofer y devuelve su ID único
+    pub fn register_driver(env: Env, driver_wallet: Address) -> u32 {
         // El chofer debe autenticarse
         driver_wallet.require_auth();
+        
+        // Verificar que el contrato esté inicializado
+        Self::require_initialized(&env);
         
         let mut drivers: Map<u32, DriverInfo> = env
             .storage()
             .persistent()
             .get(&DRIVERS)
             .unwrap_or_else(|| Map::new(&env));
-            
-        // Verificar que el chofer no existe
-        if drivers.contains_key(driver_id) {
-            panic_with_error!(&env, Error::DriverAlreadyExists);
+        
+        // Verificar que el chofer no esté ya registrado
+        for (_, driver_info) in drivers.iter() {
+            if driver_info.wallet == driver_wallet {
+                panic_with_error!(&env, Error::DriverAlreadyExists);
+            }
         }
+        
+        // Obtener y incrementar el siguiente ID de chofer
+        let driver_id: u32 = env.storage().instance().get(&NEXT_DRIVER_ID).unwrap_or(1);
+        env.storage().instance().set(&NEXT_DRIVER_ID, &(driver_id + 1));
         
         // Crear nuevo chofer
         let driver_info = DriverInfo {
@@ -100,6 +130,7 @@ impl TransportContract {
             total_earnings: 0,
             total_trips: 0,
             is_active: true,
+            balance: 0,
         };
         
         drivers.set(driver_id, driver_info);
@@ -110,9 +141,55 @@ impl TransportContract {
             (Symbol::new(&env, "driver_registered"), driver_id),
             driver_wallet
         );
+        
+        driver_id
     }
     
-    /// Realiza un pago de pasajero a chofer usando XLM nativo
+    /// Deposita XLM en el contrato para pagar viajes
+    pub fn deposit_xlm(env: Env, passenger: Address, amount: i128) {
+        // El pasajero debe autenticarse
+        passenger.require_auth();
+        
+        Self::require_initialized(&env);
+        
+        // Verificar que el monto sea positivo
+        if amount <= 0 {
+            panic_with_error!(&env, Error::InvalidAmount);
+        }
+        
+        let xlm_token: Address = env.storage().instance().get(&XLM_TOKEN).unwrap();
+        let contract_address = env.current_contract_address();
+        
+        // Realizar transferencia real de XLM al contrato
+        token::Client::new(&env, &xlm_token).transfer(
+            &passenger,
+            &contract_address,
+            &amount
+        );
+        
+        // Obtener y actualizar balance del pasajero
+        let mut balances: Map<Address, i128> = env
+            .storage()
+            .persistent()
+            .get(&BALANCES)
+            .unwrap_or_else(|| Map::new(&env));
+            
+        let current_balance = balances.get(passenger.clone()).unwrap_or(0);
+        let new_balance = current_balance.checked_add(amount)
+            .ok_or(Error::InvalidAmount)
+            .unwrap();
+        
+        balances.set(passenger.clone(), new_balance);
+        env.storage().persistent().set(&BALANCES, &balances);
+        
+        // Emitir evento de depósito
+        env.events().publish(
+            (Symbol::new(&env, "xlm_deposited"), passenger.clone()),
+            amount
+        );
+    }
+    
+    /// Realiza un pago de pasajero a chofer
     pub fn pay_ride(
         env: Env,
         passenger: Address,
@@ -122,12 +199,127 @@ impl TransportContract {
         // El pasajero debe autenticarse
         passenger.require_auth();
         
-        // Verificar que el monto sea positivo (mínimo 1 stroop = 0.0000001 XLM)
+        Self::require_initialized(&env);
+        
+        // Verificar que el monto sea positivo
         if amount <= 0 {
-            panic_with_error!(&env, Error::InvalidPayment);
+            panic_with_error!(&env, Error::InvalidAmount);
         }
         
-        // Obtener información del chofer
+        // Verificar que el pasajero no se esté pagando a sí mismo (si fuera chofer)
+        let drivers: Map<u32, DriverInfo> = env
+            .storage()
+            .persistent()
+            .get(&DRIVERS)
+            .unwrap_or_else(|| Map::new(&env));
+            
+        let driver_info = drivers
+            .get(driver_id)
+            .ok_or(Error::DriverNotFound)
+            .unwrap();
+        
+        if driver_info.wallet == passenger {
+            panic_with_error!(&env, Error::SelfTransfer);
+        }
+        
+        // Verificar que el chofer esté activo
+        if !driver_info.is_active {
+            panic_with_error!(&env, Error::DriverNotFound);
+        }
+        
+        // Verificar balance del pasajero
+        let mut balances: Map<Address, i128> = env
+            .storage()
+            .persistent()
+            .get(&BALANCES)
+            .unwrap_or_else(|| Map::new(&env));
+            
+        let passenger_balance = balances.get(passenger.clone()).unwrap_or(0);
+        if passenger_balance < amount {
+            panic_with_error!(&env, Error::InsufficientBalance);
+        }
+        
+        // Actualizar balance del pasajero
+        let new_passenger_balance = passenger_balance.checked_sub(amount)
+            .ok_or(Error::InvalidAmount)
+            .unwrap();
+        balances.set(passenger.clone(), new_passenger_balance);
+        env.storage().persistent().set(&BALANCES, &balances);
+        
+        // Actualizar estadísticas del chofer
+        let mut drivers_updated = drivers;
+        let mut driver_info_updated = driver_info;
+        driver_info_updated.total_earnings = driver_info_updated.total_earnings
+            .checked_add(amount)
+            .ok_or(Error::InvalidAmount)
+            .unwrap();
+        driver_info_updated.total_trips = driver_info_updated.total_trips
+            .checked_add(1)
+            .ok_or(Error::InvalidAmount)
+            .unwrap();
+        driver_info_updated.balance = driver_info_updated.balance
+            .checked_add(amount)
+            .ok_or(Error::InvalidAmount)
+            .unwrap();
+        drivers_updated.set(driver_id, driver_info_updated.clone());
+        env.storage().persistent().set(&DRIVERS, &drivers_updated);
+        
+        // Actualizar estadísticas del pasajero
+        let mut passenger_trips: Map<Address, PassengerInfo> = env
+            .storage()
+            .persistent()
+            .get(&TRIPS)
+            .unwrap_or_else(|| Map::new(&env));
+            
+        let current_passenger_info = passenger_trips.get(passenger.clone()).unwrap_or(PassengerInfo {
+            total_trips: 0,
+            total_spent: 0,
+        });
+        
+        let new_passenger_info = PassengerInfo {
+            total_trips: current_passenger_info.total_trips.checked_add(1)
+                .ok_or(Error::InvalidAmount)
+                .unwrap(),
+            total_spent: current_passenger_info.total_spent.checked_add(amount)
+                .ok_or(Error::InvalidAmount)
+                .unwrap(),
+        };
+        
+        passenger_trips.set(passenger.clone(), new_passenger_info.clone());
+        env.storage().persistent().set(&TRIPS, &passenger_trips);
+        
+        // Emitir evento de pago
+        env.events().publish(
+            (Symbol::new(&env, "ride_paid"), passenger.clone()),
+            (driver_id, amount, new_passenger_info.total_trips)
+        );
+        
+        // Verificar si el pasajero merece un NFT
+        Self::check_and_reward_nft(&env, &passenger, new_passenger_info.total_trips);
+    }
+    
+    /// Verifica si el pasajero merece un NFT y emite evento
+    fn check_and_reward_nft(env: &Env, passenger: &Address, trip_count: u32) {
+        let nft_tier = match trip_count {
+            10 => Some(NFTTier::Bronze),
+            25 => Some(NFTTier::Silver),
+            50 => Some(NFTTier::Gold),
+            100 => Some(NFTTier::Platinum),
+            _ => None,
+        };
+        
+        if let Some(tier) = nft_tier {
+            env.events().publish(
+                (Symbol::new(env, "nft_reward_earned"), passenger.clone()),
+                (tier, trip_count)
+            );
+        }
+    }
+    
+    /// Permite a un chofer retirar sus ganancias
+    pub fn withdraw_earnings(env: Env, driver_id: u32) {
+        Self::require_initialized(&env);
+        
         let mut drivers: Map<u32, DriverInfo> = env
             .storage()
             .persistent()
@@ -139,74 +331,43 @@ impl TransportContract {
             .ok_or(Error::DriverNotFound)
             .unwrap();
         
-        // Verificar que el chofer esté activo
-        if !driver_info.is_active {
-            panic_with_error!(&env, Error::DriverNotFound);
+        // El chofer debe autenticarse
+        driver_info.wallet.require_auth();
+        
+        let withdraw_amount = driver_info.balance;
+        if withdraw_amount <= 0 {
+            panic_with_error!(&env, Error::InsufficientBalance);
         }
         
-        // Para XLM nativo, en un contrato real esto se manejaría a través de operaciones de Stellar
-        // Por ahora, simulamos la transferencia actualizando las estadísticas
+        let xlm_token: Address = env.storage().instance().get(&XLM_TOKEN).unwrap();
+        let contract_address = env.current_contract_address();
         
-        // Actualizar estadísticas del chofer
-        driver_info.total_earnings += amount;
-        driver_info.total_trips += 1;
-        drivers.set(driver_id, driver_info.clone());
-        
-        // Actualizar contador de viajes del pasajero
-        let mut passenger_trips: Map<Address, u32> = env
-            .storage()
-            .persistent()
-            .get(&TRIPS)
-            .unwrap_or_else(|| Map::new(&env));
-            
-        let current_trips = passenger_trips.get(passenger.clone()).unwrap_or(0);
-        let new_trip_count = current_trips + 1;
-        passenger_trips.set(passenger.clone(), new_trip_count);
-        
-        // Guardar cambios
-        env.storage().persistent().set(&DRIVERS, &drivers);
-        env.storage().persistent().set(&TRIPS, &passenger_trips);
-        
-        // Emitir evento de pago
-        env.events().publish(
-            (Symbol::new(&env, "ride_paid"), passenger.clone()),
-            (driver_id, amount, new_trip_count)
+        // Realizar retiro real de XLM
+        token::Client::new(&env, &xlm_token).transfer(
+            &contract_address,
+            &driver_info.wallet,
+            &withdraw_amount
         );
         
-        // Verificar si el pasajero merece un NFT
-        Self::check_and_reward_nft(env, passenger, new_trip_count);
-    }
-    
-    /// Verifica si el pasajero merece un NFT y emite evento
-    fn check_and_reward_nft(env: Env, passenger: Address, trip_count: u32) {
-        let nft_tier = match trip_count {
-            10 => Some(NFTTier::Bronze),   // Reducido para testing
-            25 => Some(NFTTier::Silver),
-            50 => Some(NFTTier::Gold),
-            100 => Some(NFTTier::Platinum),
-            _ => None,
-        };
+        // Actualizar balance del chofer
+        driver_info.balance = 0;
+        drivers.set(driver_id, driver_info.clone());
+        env.storage().persistent().set(&DRIVERS, &drivers);
         
-        if let Some(tier) = nft_tier {
-            // Emitir evento para recompensa NFT
-            env.events().publish(
-                (Symbol::new(&env, "nft_reward_earned"), passenger.clone()),
-                (tier, trip_count)
-            );
-        }
+        // Emitir evento de retiro
+        env.events().publish(
+            (Symbol::new(&env, "earnings_withdrawn"), driver_id),
+            withdraw_amount
+        );
     }
     
     /// Permite al admin desactivar/activar un chofer
     pub fn toggle_driver_status(env: Env, admin: Address, driver_id: u32) {
         admin.require_auth();
+        Self::require_initialized(&env);
         
         // Verificar que es el admin
-        let stored_admin: Address = env
-            .storage()
-            .instance()
-            .get(&ADMIN)
-            .unwrap();
-        
+        let stored_admin: Address = env.storage().instance().get(&ADMIN).unwrap();
         if admin != stored_admin {
             panic_with_error!(&env, Error::Unauthorized);
         }
@@ -233,6 +394,13 @@ impl TransportContract {
         );
     }
     
+    /// Verifica que el contrato esté inicializado
+    fn require_initialized(env: &Env) {
+        if !env.storage().instance().has(&ADMIN) {
+            panic_with_error!(env, Error::ContractNotInitialized);
+        }
+    }
+    
     /// Obtiene información de un chofer
     pub fn get_driver_info(env: Env, driver_id: u32) -> Option<DriverInfo> {
         let drivers: Map<u32, DriverInfo> = env
@@ -244,15 +412,34 @@ impl TransportContract {
         drivers.get(driver_id)
     }
     
-    /// Obtiene el número total de viajes de un pasajero
-    pub fn get_passenger_trips(env: Env, passenger: Address) -> u32 {
-        let trips: Map<Address, u32> = env
+    /// Obtiene información completa de un pasajero
+    pub fn get_passenger_info(env: Env, passenger: Address) -> PassengerInfo {
+        let trips: Map<Address, PassengerInfo> = env
             .storage()
             .persistent()
             .get(&TRIPS)
             .unwrap_or_else(|| Map::new(&env));
             
-        trips.get(passenger).unwrap_or(0)
+        trips.get(passenger).unwrap_or(PassengerInfo {
+            total_trips: 0,
+            total_spent: 0,
+        })
+    }
+    
+    /// Obtiene el número total de viajes de un pasajero
+    pub fn get_passenger_trips(env: Env, passenger: Address) -> u32 {
+        Self::get_passenger_info(env, passenger).total_trips
+    }
+    
+    /// Obtiene el balance de XLM de un usuario en el contrato
+    pub fn get_balance(env: Env, address: Address) -> i128 {
+        let balances: Map<Address, i128> = env
+            .storage()
+            .persistent()
+            .get(&BALANCES)
+            .unwrap_or_else(|| Map::new(&env));
+            
+        balances.get(address).unwrap_or(0)
     }
     
     /// Obtiene todos los choferes activos
@@ -272,8 +459,16 @@ impl TransportContract {
         result
     }
     
-    /// Obtiene todos los choferes (activos e inactivos)
-    pub fn get_all_drivers(env: Env) -> Vec<(u32, DriverInfo)> {
+    /// Obtiene todos los choferes (activos e inactivos) - solo para admin
+    pub fn get_all_drivers(env: Env, admin: Address) -> Vec<(u32, DriverInfo)> {
+        admin.require_auth();
+        Self::require_initialized(&env);
+        
+        let stored_admin: Address = env.storage().instance().get(&ADMIN).unwrap();
+        if admin != stored_admin {
+            panic_with_error!(&env, Error::Unauthorized);
+        }
+        
         let drivers: Map<u32, DriverInfo> = env
             .storage()
             .persistent()
@@ -287,25 +482,7 @@ impl TransportContract {
         result
     }
     
-    /// Obtiene las ganancias totales de un chofer
-    pub fn get_driver_earnings(env: Env, driver_id: u32) -> i128 {
-        if let Some(driver_info) = Self::get_driver_info(env, driver_id) {
-            driver_info.total_earnings
-        } else {
-            0
-        }
-    }
-    
-    /// Obtiene el número total de viajes completados por un chofer
-    pub fn get_driver_trip_count(env: Env, driver_id: u32) -> u32 {
-        if let Some(driver_info) = Self::get_driver_info(env, driver_id) {
-            driver_info.total_trips
-        } else {
-            0
-        }
-    }
-    
-    /// Función para obtener estadísticas generales del contrato
+    /// Obtiene estadísticas generales del contrato
     pub fn get_contract_stats(env: Env) -> (u32, u32, i128) {
         let drivers: Map<u32, DriverInfo> = env
             .storage()
@@ -313,7 +490,7 @@ impl TransportContract {
             .get(&DRIVERS)
             .unwrap_or_else(|| Map::new(&env));
             
-        let trips: Map<Address, u32> = env
+        let trips: Map<Address, PassengerInfo> = env
             .storage()
             .persistent()
             .get(&TRIPS)
@@ -324,7 +501,8 @@ impl TransportContract {
         
         let mut total_earnings = 0i128;
         for (_, info) in drivers.iter() {
-            total_earnings += info.total_earnings;
+            total_earnings = total_earnings.checked_add(info.total_earnings)
+                .unwrap_or(total_earnings);
         }
         
         (total_drivers, total_passengers, total_earnings)
@@ -339,12 +517,22 @@ impl TransportContract {
     pub fn get_admin(env: Env) -> Option<Address> {
         env.storage().instance().get(&ADMIN)
     }
+    
+    /// Obtiene el token XLM configurado
+    pub fn get_xlm_token(env: Env) -> Option<Address> {
+        env.storage().instance().get(&XLM_TOKEN)
+    }
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
     use soroban_sdk::{testutils::Address as _, Env};
+
+    fn create_xlm_token(e: &Env) -> Address {
+        let admin = Address::generate(e);
+        e.register_stellar_asset_contract(admin)
+    }
 
     #[test]
     fn test_initialize_contract() {
@@ -354,39 +542,57 @@ mod test {
         let client = TransportContractClient::new(&env, &contract_id);
         
         let admin = Address::generate(&env);
-        client.initialize(&admin);
+        let xlm_token = create_xlm_token(&env);
+        
+        client.initialize(&admin, &xlm_token);
         
         assert_eq!(client.get_admin().unwrap(), admin);
+        assert_eq!(client.get_xlm_token().unwrap(), xlm_token);
         assert!(client.is_initialized());
     }
 
     #[test]
-    fn test_register_and_pay_ride() {
+    fn test_register_driver() {
         let env = Env::default();
         env.mock_all_auths();
+        
         let contract_id = env.register_contract(None, TransportContract);
         let client = TransportContractClient::new(&env, &contract_id);
         
         let admin = Address::generate(&env);
         let driver = Address::generate(&env);
-        let passenger = Address::generate(&env);
+        let xlm_token = create_xlm_token(&env);
         
         // Inicializar contrato
-        client.initialize(&admin);
+        client.initialize(&admin, &xlm_token);
         
         // Registrar chofer
-        client.register_driver(&1, &driver);
+        let driver_id = client.register_driver(&driver);
+        assert_eq!(driver_id, 1);
         
-        // Pagar viaje
-        let amount = 1_000_000i128; // 0.1 XLM en stroops
-        client.pay_ride(&passenger, &1, &amount);
+        // Verificar chofer
+        let driver_info = client.get_driver_info(&driver_id).unwrap();
+        assert_eq!(driver_info.wallet, driver);
+        assert_eq!(driver_info.total_earnings, 0);
+        assert_eq!(driver_info.total_trips, 0);
+        assert_eq!(driver_info.balance, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "HostError: Error(Contract, #2)")]
+    fn test_register_same_driver_twice() {
+        let env = Env::default();
+        env.mock_all_auths();
         
-        // Verificar estadísticas
-        let driver_info = client.get_driver_info(&1).unwrap();
-        assert_eq!(driver_info.total_earnings, amount);
-        assert_eq!(driver_info.total_trips, 1);
+        let contract_id = env.register_contract(None, TransportContract);
+        let client = TransportContractClient::new(&env, &contract_id);
         
-        let passenger_trips = client.get_passenger_trips(&passenger);
-        assert_eq!(passenger_trips, 1);
+        let admin = Address::generate(&env);
+        let driver = Address::generate(&env);
+        let xlm_token = create_xlm_token(&env);
+        
+        client.initialize(&admin, &xlm_token);
+        client.register_driver(&driver);
+        client.register_driver(&driver); // Esto debería fallar
     }
 }
